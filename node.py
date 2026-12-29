@@ -15,6 +15,7 @@ lamport_clock = 0
 vector_clock = {NODE_ID: 0}
 
 messages = []
+pending_messages = []
 seen_ids = set()
 
 state_lock = threading.Lock()
@@ -53,37 +54,76 @@ def send_messages(peer, message_queue):
         message_queue.task_done()
 
 
-def receive_message(message):
+def get_message_counts():
+    counts = {}
+
+    for message in messages:
+        sender = message["from"]
+        counts[sender] = counts.get(sender, 0) + 1
+
+    return counts
+
+
+def can_deliver(message):
+    counts = get_message_counts()
+
+    for sender, required in message["seen"].items():
+        if counts.get(sender, 0) < required:
+            return False
+
+    return True
+
+
+def process_pending_messages():
     global lamport_clock
 
+    changed = True
+
+    while changed:
+        changed = False
+
+        for message in list(pending_messages):
+
+            if can_deliver(message):
+
+                # Update Lamport clock
+                lamport_clock = max(
+                    lamport_clock,
+                    message["lamport"]
+                ) + 1
+                for node, value in message["vc"].items():
+                    vector_clock[node] = max(
+                        vector_clock.get(node, 0),
+                        value
+                    )
+
+                vector_clock[NODE_ID] += 1
+
+                messages.append({
+                    "text": message["text"],
+                    "from": message["from"],
+                    "lamport": message["lamport"],
+                    "vc": dict(message["vc"]),
+                    "seen": dict(message["seen"])
+                })
+
+                pending_messages.remove(message)
+                changed = True
+
+
+def receive_message(message):
     message_id = message["id"]
-    incoming_vc = message["vc"]
 
     with state_lock:
+
         if message_id in seen_ids:
             return
 
-        lamport_clock = max(
-            lamport_clock,
-            message["lamport"]
-        ) + 1
-
-        for node, value in incoming_vc.items():
-            vector_clock[node] = max(
-                vector_clock.get(node, 0),
-                value
-            )
-
-        vector_clock[NODE_ID] = vector_clock.get(NODE_ID, 0) + 1
-
         seen_ids.add(message_id)
 
-        messages.append({
-            "text": message["text"],
-            "from": message["from"],
-            "lamport": message["lamport"],
-            "vc": dict(incoming_vc)
-        })
+        pending_messages.append(message)
+
+        process_pending_messages()
 
 class Handler(BaseHTTPRequestHandler):
 
@@ -132,12 +172,15 @@ class Handler(BaseHTTPRequestHandler):
 
                 vector_clock[NODE_ID] += 1
 
+                seen = get_message_counts()
+
                 message = {
                     "id": str(uuid.uuid4()),
                     "text": data["text"],
                     "from": NODE_ID,
                     "lamport": lamport_clock,
-                    "vc": dict(vector_clock)
+                    "vc": dict(vector_clock),
+                    "seen": dict(seen)
                 }
 
                 seen_ids.add(message["id"])
@@ -146,7 +189,8 @@ class Handler(BaseHTTPRequestHandler):
                     "text": message["text"],
                     "from": message["from"],
                     "lamport": message["lamport"],
-                    "vc": dict(message["vc"])
+                    "vc": dict(message["vc"]),
+                    "seen": dict(message["seen"])
                 })
 
             for message_queue in send_queues.values():
@@ -157,7 +201,7 @@ class Handler(BaseHTTPRequestHandler):
 
         if self.path == "/deliver":
 
-            required = ("id", "text", "from", "lamport", "vc")
+            required = ("id", "text", "from", "lamport", "vc", "seen")
 
             if not all(key in data for key in required):
                 return self.reply(400, {"error": "invalid message"})
