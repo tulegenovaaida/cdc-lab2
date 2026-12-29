@@ -12,6 +12,7 @@ NODE_ID = os.environ["NODE_ID"]
 PEERS = os.environ["PEERS"].split(",")
 
 lamport_clock = 0
+vector_clock = {NODE_ID: 0}
 
 messages = []
 seen_ids = set()
@@ -56,6 +57,7 @@ def receive_message(message):
     global lamport_clock
 
     message_id = message["id"]
+    incoming_vc = message["vc"]
 
     with state_lock:
         if message_id in seen_ids:
@@ -66,14 +68,22 @@ def receive_message(message):
             message["lamport"]
         ) + 1
 
+        for node, value in incoming_vc.items():
+            vector_clock[node] = max(
+                vector_clock.get(node, 0),
+                value
+            )
+
+        vector_clock[NODE_ID] = vector_clock.get(NODE_ID, 0) + 1
+
         seen_ids.add(message_id)
 
         messages.append({
             "text": message["text"],
             "from": message["from"],
-            "lamport": message["lamport"]
+            "lamport": message["lamport"],
+            "vc": dict(incoming_vc)
         })
-
 
 class Handler(BaseHTTPRequestHandler):
 
@@ -120,11 +130,14 @@ class Handler(BaseHTTPRequestHandler):
             with state_lock:
                 lamport_clock += 1
 
+                vector_clock[NODE_ID] += 1
+
                 message = {
                     "id": str(uuid.uuid4()),
                     "text": data["text"],
                     "from": NODE_ID,
-                    "lamport": lamport_clock
+                    "lamport": lamport_clock,
+                    "vc": dict(vector_clock)
                 }
 
                 seen_ids.add(message["id"])
@@ -132,7 +145,8 @@ class Handler(BaseHTTPRequestHandler):
                 messages.append({
                     "text": message["text"],
                     "from": message["from"],
-                    "lamport": message["lamport"]
+                    "lamport": message["lamport"],
+                    "vc": dict(message["vc"])
                 })
 
             for message_queue in send_queues.values():
@@ -140,9 +154,10 @@ class Handler(BaseHTTPRequestHandler):
 
             return self.reply(200, {"ok": True})
 
+
         if self.path == "/deliver":
 
-            required = ("id", "text", "from", "lamport")
+            required = ("id", "text", "from", "lamport", "vc")
 
             if not all(key in data for key in required):
                 return self.reply(400, {"error": "invalid message"})
